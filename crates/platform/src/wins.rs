@@ -423,12 +423,12 @@ pub fn fullscreen(h: isize) -> Option<isize> {
         is_fullscreen_window(&class(w), style, IsZoomed(w).as_bool(), r, i.rcMonitor).then_some(m.0 as isize)
     }
 }
-/// Does what is visible of a window reach into this part of a monitor (`left, top, right, bottom`)?
+/// Does what is visible of a maximised window reach into this part of a monitor (`left, top, right, bottom`)?
 pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> bool {
     unsafe {
         let w = hwnd(h);
-        // A maximised window hangs a little over the edges, into the next monitor.
-        if IsZoomed(w).as_bool() && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST).0 as isize != monitor {
+        // Ordinary windows leave the bar where it is. A maximised window hangs a little over the edges, into the next monitor.
+        if !IsZoomed(w).as_bool() || MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST).0 as isize != monitor {
             return false;
         }
         let mut q = RECT::default();

@@ -142,7 +142,7 @@ pub struct Overlay {
     panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
-    wall: Option<Layer>,
+    wall: Vec<Layer>,
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
@@ -211,7 +211,7 @@ impl Overlay {
             panels,
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
-            wall: None,
+            wall: vec![],
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
@@ -258,17 +258,22 @@ impl Overlay {
     }
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
-    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
+    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, sharp: Option<&Rc<Bitmap>>) -> Result<()> {
+        self.wall.clear();
+        let mut brush = |b: &Rc<Bitmap>| -> Result<_> {
+            let l = self.gfx.layer()?;
+            l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
+            l.stretch()?;
+            let brush = l.brush().cast()?;
+            self.wall.push(l);
+            Ok(brush)
+        };
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
-            Some(b) => {
-                let l = self.gfx.layer()?;
-                l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
-                l.stretch()?;
-                let brush = l.brush().cast()?;
-                self.wall = Some(l);
-                Backdrop::Wallpaper(brush)
-            }
+            Some(b) => match sharp {
+                Some(s) => Backdrop::Liquid { blurred: brush(b)?, sharp: brush(s)?, amount: st.cfg.look.liquid, scale: self.scale },
+                None => Backdrop::Wallpaper(brush(b)?),
+            },
             None => Backdrop::Live,
         };
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
@@ -744,10 +749,10 @@ impl Overlay {
                 // The furthest go first, the last one is where the pointer was.
                 let after = motion.wave((last - f) * 0.4);
                 longest = longest.max(after);
-                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.72 }, motion.sink(), after, motion.popover())
+                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.72 }, motion.sink(), after, motion.sinking())
             };
         }
-        longest + motion.popover()
+        longest + motion.sinking() * 2
     }
 
     /// Step aside, or come back. `from`: where along the bar the pointer is, if it is on this screen.

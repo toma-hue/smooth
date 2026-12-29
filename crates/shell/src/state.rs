@@ -125,6 +125,7 @@ pub enum Slide {
     App(String),
     Seek,
     Tint,
+    Liquid,
     IconSize,
 }
 
@@ -211,6 +212,8 @@ pub enum Act {
     Disconnect,
     Output(String),
     Mixer,
+    /// Open or close the glass slider under the brightness.
+    GlassMenu,
     Mute,
     MuteApp(String, bool),
     Mode(os::power::Mode),
@@ -376,6 +379,7 @@ pub struct State {
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub mixer: bool,
+    pub glass_menu: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
@@ -466,6 +470,7 @@ impl State {
             levels: Default::default(),
             sound: Default::default(),
             mixer: false,
+            glass_menu: false,
             net: Default::default(),
             battery: None,
             screens: vec![],

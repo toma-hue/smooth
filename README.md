@@ -1,4 +1,10 @@
 <p align="center"><img src="docs/images/banner.webp" width="100%" alt="The bar over three wallpapers: its glass takes their colours while the pill shows music, a message and the volume"></p>
+
+> **Modified version** of [fursonek/smooth](https://github.com/fursonek/smooth), GPL-3.0, changed December 2026:
+> hides only under maximized windows, liquid glass with a **Glass** slider under Brightness, a faded change of glass,
+> the bar stays under Windows' own Start over games, starts at sign-in through a scheduled task, and does not look for updates.
+> To install, download `Smooth-Setup.exe` from this repository's releases and open it.
+
 <h1 align="center">Smooth</h1>
 <p align="center">A shell for Windows 11: a floating bar of glass islands, and one pill that grows into whatever you need.</p>
 <p align="center"><a href="https://github.com/fursonek/smooth/releases/latest">Download</a> · <a href="https://discord.gg/ypYdthMUR6">Discord</a> · <a href="CHANGELOG.md">What is new</a></p>

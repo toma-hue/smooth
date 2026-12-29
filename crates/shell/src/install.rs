@@ -22,6 +22,8 @@ type Done = windows::core::Result<()>;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// Says that the sign-in task exists, so that nothing has to be started to find out.
+const OURS: &str = r"Software\Smooth";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
 
 fn exe() -> PathBuf {
@@ -32,16 +34,71 @@ fn wrong(m: impl std::fmt::Display) -> Error {
 }
 
 pub fn autostart() -> bool {
+    if util::reg_text(HKEY_CURRENT_USER, OURS, "Task").is_some() {
+        return true;
+    }
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
 }
 pub fn set_autostart(on: bool) -> Done {
+    start_at_sign_in(on.then(exe).as_deref())
+}
+/// A task that runs at sign-in: Windows holds programs of the Run key back for half a minute and more.
+/// The Run key stays for where no task can be made.
+/// shortcut: Task Manager does not list it, turn it off in Smooth's settings or Task Scheduler.
+fn start_at_sign_in(file: Option<&Path>) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
-    if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+    util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    let name = format!("{APP} {}", std::env::var("USERNAME").unwrap_or_default());
+    let schtasks = |args: &[&std::ffi::OsStr]| {
+        let tool = folder("SystemRoot", r"System32\schtasks.exe");
+        Command::new(tool).args(args).creation_flags(CREATE_NO_WINDOW.0).status().is_ok_and(|s| s.success())
+    };
+    let Some(file) = file else {
+        if util::reg_text(HKEY_CURRENT_USER, OURS, "Task").is_some() && !schtasks(&["/Delete".as_ref(), "/TN".as_ref(), name.as_ref(), "/F".as_ref()]) {
+            return Err(wrong("schtasks /Delete"));
+        }
+        util::reg_delete_tree(HKEY_CURRENT_USER, OURS);
+        return Ok(());
+    };
+    let xml = std::env::temp_dir().join(format!("smooth-task-{}.xml", std::process::id()));
+    let text: Vec<u8> = std::iter::once(0xfeff).chain(task(&user, &file.to_string_lossy()).encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&xml, text).map_err(wrong)?;
+    let made = schtasks(&["/Create".as_ref(), "/TN".as_ref(), name.as_ref(), "/XML".as_ref(), xml.as_ref(), "/F".as_ref()]);
+    let _ = std::fs::remove_file(&xml);
+    if made {
+        util::reg_set_text(HKEY_CURRENT_USER, OURS, "Task", &name)
     } else {
-        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
-        Ok(())
+        util::reg_delete_tree(HKEY_CURRENT_USER, OURS);
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", file.display()))
+    }
+}
+/// The short wait lets Explorer put up its taskbar first.
+fn task(user: &str, file: &str) -> String {
+    let safe = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let (user, file) = (safe(user), safe(file));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><UserId>{user}</UserId><Delay>PT2S</Delay></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{file}</Command></Exec></Actions>
+</Task>
+"#
+    )
+}
+/// Whoever had it in the Run key is moved to the task, once.
+pub fn move_autostart() {
+    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() && autostart() {
+        let _ = set_autostart(true);
     }
 }
 
@@ -95,8 +152,8 @@ pub fn install() -> Done {
     }
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+        if autostart() {
+            start_at_sign_in(Some(&to))?;
         }
         Command::new(&to).spawn().map_err(wrong)?;
     }
@@ -297,8 +354,14 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::copy;
+    use super::{copy, task};
     use std::path::Path;
+
+    #[test]
+    fn task_escapes_what_it_is_given() {
+        let t = task(r"PC\A&B", r"C:\A<B\smooth.exe");
+        assert!(t.contains(r"<UserId>PC\A&amp;B</UserId>") && t.contains(r"<Command>C:\A&lt;B\smooth.exe</Command>"));
+    }
 
     #[test]
     fn knows_which_copy_a_status_line_runs() {

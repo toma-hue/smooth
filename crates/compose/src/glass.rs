@@ -34,6 +34,8 @@ pub enum Backdrop {
     Live,
     /// The wallpaper, blurred once. Placed at the origin of the overlay.
     Wallpaper(CompositionBrush),
+    /// The wallpaper seen through a lens: bent at the rim, and clearer the higher `amount` is.
+    Liquid { blurred: CompositionBrush, sharp: CompositionBrush, amount: f32, scale: f32 },
     Solid,
 }
 
@@ -91,7 +93,13 @@ pub struct Glass {
     pub root: ContainerVisual,
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
+    /// The bent rings of liquid glass; empty otherwise.
+    lens: ContainerVisual,
     tint: SpriteVisual,
+    /// Whether the glass shows the wallpaper; `None` before the first style.
+    on_wall: Cell<Option<bool>>,
+    /// The glass as it was, fading away over the new one.
+    ghost: RefCell<Option<ContainerVisual>>,
     shadow: SpriteVisual,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -144,6 +152,8 @@ impl Glass {
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
         }
+        let lens = c.CreateContainerVisual()?;
+        body.Children()?.InsertAbove(&lens, &backdrop)?;
         let content = c.CreateContainerVisual()?;
         body.Children()?.InsertAtTop(&content)?;
         let above = c.CreateContainerVisual()?;
@@ -169,7 +179,10 @@ impl Glass {
             root,
             props,
             backdrop,
+            lens,
             tint,
+            on_wall: Cell::new(None),
+            ghost: RefCell::new(None),
             shadow,
             rim,
             content,
@@ -203,6 +216,12 @@ impl Glass {
 
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
+        let on_wall = matches!(s.backdrop, Backdrop::Wallpaper(_) | Backdrop::Liquid { .. });
+        let was = self.on_wall.replace(Some(on_wall));
+        self.drop_ghost()?;
+        if let Some(w) = was.filter(|w| *w != on_wall) {
+            self.fade_from(w)?;
+        }
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
@@ -216,7 +235,7 @@ impl Glass {
                     self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
                 }
             }
-            Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
+            Backdrop::Wallpaper(b) | Backdrop::Liquid { blurred: b, .. } => self.backdrop.SetBrush(b)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
@@ -231,7 +250,7 @@ impl Glass {
         }
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);
-        if let Backdrop::Wallpaper(_) = s.backdrop {
+        if let Backdrop::Wallpaper(_) | Backdrop::Liquid { .. } = s.backdrop {
             self.backdrop.StopAnimation(h!("Offset"))?;
             self.backdrop.StopAnimation(h!("Size"))?;
             self.backdrop.SetOffset(Vector3::default())?;
@@ -246,18 +265,99 @@ impl Glass {
         tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
         tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
         self.tint.SetBrush(&tint)?;
+        self.lens.Children()?.RemoveAll()?;
+        let amount = match &s.backdrop {
+            Backdrop::Liquid { blurred, sharp, amount, scale } => {
+                self.bend(blurred, sharp, *amount, *scale)?;
+                *amount
+            }
+            _ => 0.0,
+        };
+        // Clear glass is less coloured, but never so little that words on it get lost.
+        self.tint.SetOpacity(1.0 - 0.6 * amount)?;
 
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        let edge = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        edge.SetStrokeBrush(&rim)?;
+        edge.SetStrokeThickness(1.0 + amount)?;
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+    }
+
+    fn drop_ghost(&self) -> Result<()> {
+        if let Some(g) = self.ghost.take() {
+            self.tint.Parent()?.Children()?.Remove(&g)?;
+        }
+        Ok(())
+    }
+    /// Keep a copy of the glass as it is on top, and let it fade: no hard cut between the two kinds.
+    /// It runs in the compositor. shortcut: the faded copy stays until the next style, unseen.
+    fn fade_from(&self, on_wall: bool) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let ghost = c.CreateContainerVisual()?;
+        let back = c.CreateSpriteVisual()?;
+        back.SetBrush(&self.backdrop.Brush()?)?;
+        let tint = c.CreateSpriteVisual()?;
+        tint.SetBrush(&self.tint.Brush()?)?;
+        tint.SetOpacity(self.tint.Opacity()?)?;
+        for (v, whole) in [(&back, on_wall), (&tint, false)] {
+            if whole {
+                v.SetSize(self.rim.Size()?)?;
+            } else {
+                v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+                v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+            }
+        }
+        let rings = c.CreateContainerVisual()?;
+        let old: Vec<Visual> = self.lens.Children()?.into_iter().collect();
+        self.lens.Children()?.RemoveAll()?;
+        for r in old {
+            rings.Children()?.InsertAtTop(&r)?;
+        }
+        ghost.Children()?.InsertAtTop(&back)?;
+        ghost.Children()?.InsertAtTop(&rings)?;
+        ghost.Children()?.InsertAtTop(&tint)?;
+        self.tint.Parent()?.Children()?.InsertAbove(&ghost, &self.tint)?;
+        fade(&ghost, Some(1.0), 0.0, Duration::from_millis(450), Duration::ZERO)?;
+        self.ghost.replace(Some(ghost));
+        Ok(())
+    }
+
+    /// Rings from the rim inwards, each magnifying the wallpaper less than the one around it. All of
+    /// it is expressions of the shape, so it follows the springs without any work of ours.
+    fn bend(&self, blurred: &CompositionBrush, sharp: &CompositionBrush, amount: f32, scale: f32) -> Result<()> {
+        const RINGS: u32 = 5;
+        let c = &self.gfx.compositor;
+        let size = self.rim.Size()?;
+        for i in 0..=RINGS {
+            let inset = i as f32 * 3.0 * scale;
+            let bend = 14.0 * scale * amount * (1.0 - i as f32 / RINGS as f32).powi(2);
+            let geo = c.CreateRoundedRectangleGeometry()?;
+            geo.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector2(g.px - g.w * g.ax + {inset}, g.py - g.h * g.ay + {inset})")))?)?;
+            geo.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(Max(g.w - {0}, 0), Max(g.h - {0}, 0))", inset * 2.0)))?)?;
+            geo.StartAnimation(h!("CornerRadius"), &self.expr(&HSTRING::from(format!("Vector2(Max(Min(g.r, g.h / 2) - {inset}, 0), Max(Min(g.r, g.h / 2) - {inset}, 0))")))?)?;
+            let ring = c.CreateContainerVisual()?;
+            ring.SetSize(size)?;
+            ring.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+            for (brush, opacity) in [(sharp, 1.0), (blurred, 1.0 - amount)] {
+                let v = c.CreateSpriteVisual()?;
+                v.SetSize(size)?;
+                v.SetBrush(brush)?;
+                v.SetOpacity(opacity)?;
+                v.StartAnimation(h!("CenterPoint"), &self.expr(h!("Vector3(g.px - g.w * g.ax + g.w / 2, g.py - g.h * g.ay + g.h / 2, 0)"))?)?;
+                v.StartAnimation(h!("Scale"), &self.expr(&HSTRING::from(format!("Vector3(Max(g.w, 1) / Max(g.w - 2 * Min({bend}, g.h / 4), 1), Max(g.h, 1) / Max(g.h - 2 * Min({bend}, g.h / 4), 1), 1)")))?)?;
+                ring.Children()?.InsertAtTop(&v)?;
+            }
+            self.lens.Children()?.InsertAtTop(&ring)?;
+        }
+        Ok(())
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {

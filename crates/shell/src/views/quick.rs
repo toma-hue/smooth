@@ -53,7 +53,8 @@ fn brightness_never_controls_a_different_screen() {
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
-            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+            // Volume, and above it the brightness or, without one, the glass.
+            let sliders = 2.0;
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
             PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
         }
@@ -188,10 +189,20 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
     wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), Some(Act::Open(What::Quick(Quick::Power))));
     a.cut_top(12.0);
+    let glass = |ui: &mut Ui, r: Rect| ui.slider(r, st.cfg.look.liquid, Some(g::DROP), tr("Glass"), Slide::Liquid);
     if let Some(s) = brightness(st, ui.ctx) {
-        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
-        a.cut_top(10.0);
+        let mut row = a.cut_top(38.0);
+        let button = row.cut_right(38.0);
+        row.cut_right(6.0);
+        ui.slider(row, s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+        let toggle = ui.icon_button(button, if st.glass_menu { g::UP } else { g::DOWN }, tr("Glass"), Act::GlassMenu);
+        toggle.role = Role::Toggle(st.glass_menu);
+        toggle.tip = Some(tr("Glass").into());
+    } else {
+        // No brightness to set here, so nothing to open it from.
+        glass(ui, a.cut_top(38.0));
     }
+    a.cut_top(10.0);
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
     volume.cut_right(6.0);
@@ -209,6 +220,9 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.text(label, tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         tiles.cut_bottom(12.0);
         ui.out.body = Some((tiles, session_height(st)));
+    } else if st.glass_menu && brightness(st, ui.ctx).is_some() {
+        ui.text(tr("Glass"), tiles.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        glass(ui, tiles.cut_top(38.0));
     } else {
         shortcuts(ui, tiles);
     }

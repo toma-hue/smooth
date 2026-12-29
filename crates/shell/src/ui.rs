@@ -49,6 +49,7 @@ pub mod g {
     pub const CAMERA: char = '\u{E722}';
     pub const MIC: char = '\u{E720}';
     pub const SUN: char = '\u{E706}';
+    pub const DROP: char = '\u{EB42}';
     pub const NIGHT: char = '\u{F08C}';
     pub const TIMER: char = '\u{E916}';
     pub const CLOCK: char = '\u{E823}';

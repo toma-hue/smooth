@@ -303,8 +303,15 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::Device(id));
                 self.dirty |= topic::SOUND;
             }
+            Act::GlassMenu => {
+                self.st.glass_menu ^= true;
+                self.st.mixer = false;
+                let _ = self.to.audio.send(audio::Cmd::Watch(false));
+                self.dirty |= topic::SOUND;
+            }
             Act::Mixer => {
                 self.st.mixer ^= true;
+                self.st.glass_menu = false;
                 let _ = self.to.audio.send(audio::Cmd::Watch(self.st.mixer));
                 self.dirty |= topic::SOUND;
             }

@@ -189,6 +189,10 @@ impl Motion {
     pub fn content_out(&self) -> Duration {
         self.time(80.0)
     }
+    /// Half of the way over the edge: seen in full while it slides, then fading for as long again.
+    pub fn sinking(&self) -> Duration {
+        self.time(170.0)
+    }
     pub fn popover(&self) -> Duration {
         self.time(140.0)
     }

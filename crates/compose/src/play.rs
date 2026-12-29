@@ -52,11 +52,21 @@ impl Carrier {
     }
     /// Go there and disappear.
     pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration) -> Result<()> {
-        self.gone.set(Some(Instant::now() + after + time));
+        self.gone.set(Some(Instant::now() + after + time * 2));
         go(&self.visual, h!("Offset.X"), None, to.x, on, after)?;
         go(&self.visual, h!("Offset.Y"), None, to.y, on, after)?;
         scale(&self.visual, None, to.scale, on, after)?;
-        fade(&self.visual, None, 0.0, time, after)
+        if time.is_zero() {
+            return fade(&self.visual, None, 0.0, time, after);
+        }
+        // It stays solid while it slides, and only then fades.
+        let a = self.visual.Compositor()?.CreateScalarKeyFrameAnimation()?;
+        a.InsertExpressionKeyFrame(0.0, h!("this.StartingValue"))?;
+        a.InsertExpressionKeyFrame(0.5, h!("this.StartingValue"))?;
+        a.InsertKeyFrame(1.0, 0.0)?;
+        a.SetDuration(span(time * 2))?;
+        a.SetDelayTime(span(after))?;
+        self.visual.StartAnimation(h!("Opacity"), &a)
     }
 }
 

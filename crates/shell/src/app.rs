@@ -167,6 +167,8 @@ pub struct App {
     pub unsaved: Unsaved,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
+    /// The same pictures unblurred, for liquid glass.
+    sharp: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
@@ -202,6 +204,8 @@ pub struct App {
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
+    /// Start or Search of Windows itself is in front of a game: the bar belongs under it.
+    pub native_start: bool,
     visible: bool,
     /// The player whose sound moves the bars.
     listening: Option<String>,
@@ -262,6 +266,9 @@ impl App {
         st.screen = store::load(&file("screen.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
+        if !run.trial && !run.hands_off {
+            crate::install::move_autostart();
+        }
         st.autostart = crate::install::autostart();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
@@ -290,6 +297,7 @@ impl App {
             unsaved: Unsaved::default(),
             lister: wins::Lister::default(),
             walls: HashMap::new(),
+            sharp: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
@@ -311,6 +319,7 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            native_start: false,
             visible: true,
             listening: None,
             used: (String::new(), util::now()),
@@ -1147,7 +1156,8 @@ impl App {
                     self.agents(now);
                 }
             }
-            Msg::Wallpaper(small, accent, blurred) => {
+            Msg::Wallpaper(small, accent, blurred, sharp) => {
+                self.sharp = sharp.into_iter().map(|(id, p)| (id, Bitmap::new(p.w, p.h, p.bgra))).collect();
                 st.wallpaper = Some(Bitmap::new(small.w, small.h, small.bgra));
                 self.walls = blurred.into_iter().map(|(id, p)| (id, Bitmap::new(p.w, p.h, p.bgra))).collect();
                 let accent = accent.unwrap_or(smooth_core::color::rgb(0x7aa2f7));
@@ -1210,15 +1220,19 @@ impl App {
         let solid = self.solid();
         let use_wall = self.wallpaper_glass();
         for s in &mut self.screens {
-            let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
-            let _ = s.restyle(&self.st, self.motion, solid, wall);
+            // Over a maximised or full-screen app the glass shows that app, not the wallpaper.
+            let over = self.reached.contains(&s.m.id) || self.covered.contains(&s.m.id);
+            let sharp = self.sharp.get(&s.m.id).filter(|_| self.st.cfg.look.liquid > 0.0 && !solid && !over);
+            let wall = self.walls.get(&s.m.id).filter(|_| use_wall || sharp.is_some());
+            let _ = s.restyle(&self.st, self.motion, solid, wall, sharp);
         }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
-        let v = if self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
+        let clear = self.st.cfg.look.liquid > 0.0;
+        let v = if self.wallpaper_glass() || clear { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
         let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
-        jobs::wallpaper(&self.link, main, v);
+        jobs::wallpaper(&self.link, main, v, clear);
     }
 
     fn monitors(&self) -> Vec<util::Monitor> {
@@ -1449,7 +1463,7 @@ impl App {
         // Start takes focus from the game. Keep checking the window it will return to.
         let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut covered: Vec<isize> = vec![];
-        self.reached.clear();
+        let reached_before = std::mem::take(&mut self.reached);
         for s in &self.screens {
             let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
             if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
@@ -1481,6 +1495,13 @@ impl App {
             }
             self.dirty |= topic::CLOCK;
         }
+        // A protected game keeps the Win key from us, so Windows opens its own Start over it.
+        if std::mem::replace(&mut self.native_start, front_is_shell_overlay) != front_is_shell_overlay {
+            for s in &self.screens {
+                s.vanish(game && !front_is_shell_overlay);
+            }
+            self.dirty |= topic::CLOCK;
+        }
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
             let near = !covered.contains(&m) && self.screens.iter().any(|s| s.m.id == m && self.near(s));
@@ -1491,7 +1512,11 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        let covered_changed = self.covered != covered;
         self.covered = covered;
+        if self.st.cfg.look.liquid > 0.0 && (covered_changed || reached_before != self.reached) {
+            self.later(Tick::Restyle, 1);
+        }
         // The settings stay open next to other windows, but not on top of a video.
         if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && wins::fullscreen(front) == Some(p.monitor)) {
             self.close(false);
@@ -1502,7 +1527,7 @@ impl App {
     pub fn aside(&mut self) {
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
-            let full = self.covered.contains(&id) || self.game && self.covered.is_empty();
+            let full = !self.native_start && (self.covered.contains(&id) || self.game && self.covered.is_empty());
             self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
@@ -1522,7 +1547,7 @@ impl App {
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
-                used: panel == Some(false) && !shot || panel.is_none() && menu,
+                used: self.native_start || panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(full),
             });
@@ -1692,6 +1717,7 @@ impl App {
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
         self.st.mixer = false;
+        self.st.glass_menu = false;
         let watch = matches!(w, What::Quick(Quick::Sound));
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
@@ -2119,7 +2145,7 @@ impl App {
                 self.gfx.shared.set_family(&now.look.font);
             }
             self.look();
-            if was.look.glass != now.look.glass {
+            if was.look.glass != now.look.glass || (was.look.liquid > 0.0) != (now.look.liquid > 0.0) {
                 self.wallpaper();
             }
             self.after(Tick::Restyle, 25);
